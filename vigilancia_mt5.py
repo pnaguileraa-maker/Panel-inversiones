@@ -34,6 +34,16 @@ import analisis_diario as motor
 MT5_LOGIN = os.getenv("MT5_LOGIN")
 MT5_PASSWORD = os.getenv("MT5_PASSWORD")
 MT5_SERVER = os.getenv("MT5_SERVER")
+# Ruta al terminal64.exe de MT5 (opcional). Si se define, mt5.initialize() LANZA el
+# terminal solo si no está corriendo (sin ventana visible que alguien tenga que abrir a
+# mano) y se loguea con las credenciales de abajo — necesario para que esto corra
+# desatendido en un VPS. Si se deja vacío, se asume que el terminal ya está abierto
+# (comportamiento original en el notebook).
+MT5_TERMINAL_PATH = os.getenv("MT5_TERMINAL_PATH") or None
+
+# Cuántos ciclos de sondeo seguidos sin poder descargar datos de ningún activo antes de
+# asumir que se perdió la sesión con MT5 y forzar una reconexión.
+CICLOS_SIN_DATOS_PARA_RECONECTAR = 3
 
 SIMBOLOS_MT5 = {
     "Oro": "XAUUSD",
@@ -56,9 +66,16 @@ ARCHIVO_ESTADO = "estado_vigilancia_mt5.json"
 
 def conectar_mt5(reintentos=5, espera_seg=10):
     """Inicializa la sesión de MT5; reintenta con espera si el terminal está cerrado o la
-    conexión falla, en vez de morir en el primer intento."""
+    conexión falla, en vez de morir en el primer intento. Si MT5_TERMINAL_PATH está
+    definido, mt5.initialize() lanza el terminal solo (sin que nadie lo abra a mano) y se
+    loguea con las credenciales — lo que permite correr esto desatendido en un VPS."""
+    kwargs = dict(login=int(MT5_LOGIN), password=MT5_PASSWORD, server=MT5_SERVER)
+    if MT5_TERMINAL_PATH:
+        kwargs["path"] = MT5_TERMINAL_PATH
+
     for intento in range(1, reintentos + 1):
-        if mt5.initialize(login=int(MT5_LOGIN), password=MT5_PASSWORD, server=MT5_SERVER):
+        mt5.shutdown()  # por si quedó una sesión previa a medio caer
+        if mt5.initialize(**kwargs):
             info = mt5.account_info()
             print(f"✅ Conectado a MT5. Cuenta {info.login} ({info.company}), balance {info.balance} {info.currency}.")
             return True
@@ -139,6 +156,10 @@ def _vela_actual_id(datos_tf):
 
 
 def ciclo_vigilancia(estado):
+    """Devuelve cuántos de los 5 activos SÍ se pudieron procesar (sirve para que main()
+    detecte una sesión de MT5 caída: si ninguno responde durante varios ciclos seguidos,
+    no es que el mercado esté cerrado, es que se perdió la conexión)."""
+    procesados_ok = 0
     for nombre, simbolo in SIMBOLOS_MT5.items():
         try:
             datos_tf = descargar_multitemporal_mt5(simbolo)
@@ -150,6 +171,7 @@ def ciclo_vigilancia(estado):
         if senal is None:
             continue
 
+        procesados_ok += 1
         vela_id = _vela_actual_id(datos_tf)
         print(
             f"   {nombre:15s} precio={senal['precio']:.4f} prob={senal['probabilidad']:.0f}% "
@@ -165,6 +187,8 @@ def ciclo_vigilancia(estado):
         estado[nombre] = vela_id
         guardar_estado(estado)
 
+    return procesados_ok
+
 
 def main():
     if not MT5_LOGIN or not MT5_PASSWORD or not MT5_SERVER:
@@ -177,12 +201,27 @@ def main():
 
     motor.enviar_telegram_mensaje("🎯 *Vigilancia MT5 en vivo iniciada* — sondeando cada 30s.")
     estado = cargar_estado()
+    ciclos_sin_datos = 0
 
     try:
         while True:
             ahora = datetime.datetime.now(motor.ZONA_CHILE).strftime("%H:%M:%S")
             print(f"\n🔎 Sondeo {ahora} (Chile)")
-            ciclo_vigilancia(estado)
+            procesados_ok = ciclo_vigilancia(estado)
+
+            if procesados_ok == 0:
+                ciclos_sin_datos += 1
+            else:
+                ciclos_sin_datos = 0
+
+            if ciclos_sin_datos >= CICLOS_SIN_DATOS_PARA_RECONECTAR:
+                print("⚠️ Varios ciclos seguidos sin datos de ningún activo; se asume sesión de MT5 caída. Reconectando...")
+                if conectar_mt5():
+                    ciclos_sin_datos = 0
+                else:
+                    motor.enviar_telegram_mensaje("🛑 *Vigilancia MT5: se perdió la conexión y no se pudo reconectar.* Revisa el VPS/terminal.")
+                    break
+
             time.sleep(INTERVALO_SONDEO_SEGUNDOS)
     except KeyboardInterrupt:
         print("\n🛑 Detenido por el usuario.")
