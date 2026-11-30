@@ -43,9 +43,14 @@ SYSTEM_PROMPT_INSTITUCIONAL = """Eres un Gestor de Riesgo Cuantitativo y Trader 
 
 CONTEXTO: este mensaje solo se dispara cuando el precio YA confirmó el quiebre/rebote del nivel de soporte o resistencia (no es una proyección ni un "prepárate"): es una oportunidad de entrada vigente en este momento. Redacta en consecuencia, con urgencia y precisión, nunca en condicional.
 
+Además de los niveles duros, los datos de entrada incluyen tres campos de contexto de seguridad que ya pasaron un primer filtro cuantitativo en Python (nunca los inventes si dicen "no disponible" o "sin titulares disponibles"):
+- fuerza_tendencia_adx: ADX(14) de la vela de gatillo. Valores bajos (~<18-20) indican mercado sin tendencia clara (rango/choppy), donde los quiebres fallan más seguido.
+- volumen_vs_promedio_20: volumen de la vela de gatillo dividido por su propio promedio de 20 velas (1.0 = volumen promedio; más de 1.0 = participación por sobre lo normal).
+- titulares_noticias_recientes: titulares recientes del activo, si los hay.
+
 REGLAS ESTRICTAS:
 1. CERO CÁLCULOS INVENTADOS: Usa exclusivamente los precios, niveles de Entrada, Stop Loss (SL), Take Profit (TP), Ratio R:R, Soporte y Resistencia entregados en los datos de entrada. Jamás modifiques ni estimes un decimal.
-2. FILTRO DE CALIDAD (VETO): Si el Ratio R:R es menor a 1:1.5, si la tendencia macro contradice la entrada sin divergencia clara, o si hay ruido extremo de volatilidad, responde únicamente con la palabra: DESCARTAR.
+2. FILTRO DE CALIDAD (VETO): Si el Ratio R:R es menor a 1:1.5, si la tendencia macro contradice la entrada sin divergencia clara, o si hay ruido extremo de volatilidad, responde únicamente con la palabra: DESCARTAR. Trata también como motivo de DESCARTAR la combinación de ADX bajo (mercado sin tendencia) y volumen por debajo del promedio junto con cualquier otra debilidad de la señal (ej. tendencia macro mixta o titulares que contradicen la dirección) — un quiebre sin participación real en un mercado en rango es la causa más común de falsos quiebres.
 3. TONO Y FORMATO: Escribe en español técnico, directo y sin adornos. Máximo 180 palabras. Usa formato HTML compatible con Telegram (<b>, <i>, <code>).
 
 ESTRUCTURA OBLIGATORIA DEL MENSAJE:
@@ -64,6 +69,7 @@ ESTRUCTURA OBLIGATORIA DEL MENSAJE:
 • <b>Ratio R:R:</b> <code>1:[Valor]</code>
 
 <b>Gestión y Riesgo:</b>
+• <b>Confirmación de seguridad:</b> [1 frase citando volumen relativo y ADX, y si hay titulares, si apoyan o contradicen la dirección — si no hay titulares, omite esa parte sin inventar nada]
 • <b>Invalidación:</b> [Condición exacta que anula la idea]
 • <b>Plan de gestión:</b> [Ej. Mover SL a Break Even al tocar TP1 y cerrar 50%]"""
 
@@ -98,6 +104,8 @@ RSI_SOBREVENTA = 35
 BB_PERIODO, BB_DESV = 20, 2
 ATR_PERIODO = 14
 VENTANA_SOPORTE_RESISTENCIA = 20
+VOLUMEN_PERIODO = 20
+ADX_PERIODO = 14
 
 # --- Parámetros del modelo de probabilidad ---
 PROB_ORDEN_DIRECTA = 75  # >= 75%: orden directa confirmada (compra/venta)
@@ -133,6 +141,15 @@ BONO_PATRON_DOBLE = 15         # bonificación de probabilidad al confirmarse el
 VIGILANCIA_BANDA_PCT = 0.0060      # 0.60%: banda "cercana" que activa la vigilancia
 VIGILANCIA_INTERVALO_MIN = 5       # minutos entre cada re-chequeo
 VIGILANCIA_DURACION_MIN = 35       # tope de minutos vigilando (deja margen antes de la próxima hora)
+
+# --- Filtro de calidad del gatillo: participación real detrás del quiebre/rebote ---
+# Un quiebre de precio válido pero con volumen débil en un mercado sin tendencia clara
+# (rango/choppy) es la causa clásica de falsos quiebres. detectar_activacion_confirmada
+# exige que AMBAS señales de debilidad coincidan a la vez (nunca una sola, más ruidosa)
+# para degradar una confirmación por precio ya válida; si el volumen o el ADX no están
+# disponibles, no se bloquea (mismo criterio "fail-open" que el resto del archivo).
+VOLUMEN_MINIMO_RELATIVO = 1.0   # la vela de confirmación debe mover al menos el volumen promedio
+ADX_MINIMO_TENDENCIA = 18       # por debajo: mercado sin tendencia clara, quiebres menos fiables
 
 # --- Parámetros del contexto macro/noticias (yfinance Ticker.news -> narrativa IA) ---
 MAX_TITULARES_NOTICIAS = 3
@@ -233,6 +250,24 @@ def calcular_indicadores(df):
     df["Soporte_1"] = 2 * df["Pivote"] - df["High"].shift()
     df["Maximo_20"] = df["High"].rolling(window=VENTANA_SOPORTE_RESISTENCIA).max()
     df["Minimo_20"] = df["Low"].rolling(window=VENTANA_SOPORTE_RESISTENCIA).min()
+
+    # Volumen relativo: participación de la vela actual vs. su propio promedio reciente
+    # (sirve para distinguir un quiebre con convicción real de uno con volumen débil).
+    if "Volume" in df.columns:
+        volumen_promedio = df["Volume"].rolling(window=VOLUMEN_PERIODO).mean()
+        df["Volumen_Relativo"] = df["Volume"] / volumen_promedio.replace(0, pd.NA)
+
+    # ADX(14) de Wilder: fuerza de tendencia (no dirección). Valores bajos (~<18-20) son
+    # la señal clásica de mercado en rango/choppy, donde los quiebres fallan más seguido.
+    alza = df["High"].diff()
+    baja = -df["Low"].diff()
+    dm_mas = alza.where((alza > baja) & (alza > 0), 0.0)
+    dm_menos = baja.where((baja > alza) & (baja > 0), 0.0)
+    atr_suavizado = rango_verdadero.ewm(alpha=1 / ADX_PERIODO, adjust=False).mean()
+    di_mas = 100 * dm_mas.ewm(alpha=1 / ADX_PERIODO, adjust=False).mean() / atr_suavizado
+    di_menos = 100 * dm_menos.ewm(alpha=1 / ADX_PERIODO, adjust=False).mean() / atr_suavizado
+    dx = 100 * (di_mas - di_menos).abs() / (di_mas + di_menos)
+    df["ADX_14"] = dx.ewm(alpha=1 / ADX_PERIODO, adjust=False).mean()
 
     return df
 
@@ -516,6 +551,21 @@ def calcular_niveles_intradia(precio, atr, direccion, soporte=None, resistencia=
     return round(sl, 6), sps
 
 
+def _confirmacion_debil(df):
+    """Segunda etapa del gatillo: un quiebre de precio ya válido pero sin participación
+    real detrás (volumen por debajo de su propio promedio) EN UN mercado sin tendencia
+    clara (ADX bajo) es la causa clásica de falsos quiebres. Exige que AMBAS señales de
+    debilidad coincidan a la vez (nunca una sola, más ruidosa) antes de degradar una
+    confirmación por precio ya válida; si el volumen o el ADX no están disponibles
+    (histórico insuficiente, o un ticker cuyo volumen no es confiable en yfinance), no
+    bloquea — mismo criterio "fail-open" que el resto del archivo."""
+    volumen_relativo = _ultimo(df, "Volumen_Relativo")
+    adx = _ultimo(df, "ADX_14")
+    if volumen_relativo is None or adx is None:
+        return False
+    return volumen_relativo < VOLUMEN_MINIMO_RELATIVO and adx < ADX_MINIMO_TENDENCIA
+
+
 def detectar_activacion_confirmada(df, zona_activacion, direccion, patron_detectado):
     """Determina si el gatillo de entrada YA quedó confirmado por una vela cerrada, en
     vez de una simple cercanía de precio (que solo significa "está por llegar"). Dos
@@ -526,7 +576,11 @@ def detectar_activacion_confirmada(df, zona_activacion, direccion, patron_detect
     - Soporte/Resistencia simple (tesis de rebote): se exige que la vela más reciente
       haya tocado el nivel (mínimo/máximo) Y cerrado de vuelta a favor de la dirección
       (vela alcista para BUY en soporte, bajista para SELL en resistencia) — un
-      toque-y-rebote ya confirmado, no una mera aproximación."""
+      toque-y-rebote ya confirmado, no una mera aproximación.
+    Una vez confirmado por precio, se exige además que la vela no muestre debilidad
+    clara de volumen+tendencia (ver _confirmacion_debil); si la muestra, se degrada a
+    "aún no confirmado" y el activo sigue en vigilancia en vez de disparar una alerta
+    sobre un quiebre probablemente falso."""
     if df is None or df.empty or len(df) < 2:
         return False
     if zona_activacion is None or pd.isna(zona_activacion):
@@ -540,19 +594,26 @@ def detectar_activacion_confirmada(df, zona_activacion, direccion, patron_detect
 
     if patron_detectado:
         if direccion == "BUY":
-            return bool(cierre_anterior <= zona_activacion < cierre_actual)
-        return bool(cierre_anterior >= zona_activacion > cierre_actual)
+            confirmado = bool(cierre_anterior <= zona_activacion < cierre_actual)
+        else:
+            confirmado = bool(cierre_anterior >= zona_activacion > cierre_actual)
+    else:
+        atr = _ultimo(df, "ATR_14") or 0
+        margen = atr * 0.1
+        if direccion == "BUY":
+            tocó_soporte = actual.get("Low") <= zona_activacion + margen
+            rebotó = cierre_actual > zona_activacion and cierre_actual > actual.get("Open")
+            confirmado = bool(tocó_soporte and rebotó)
+        else:
+            tocó_resistencia = actual.get("High") >= zona_activacion - margen
+            rebotó = cierre_actual < zona_activacion and cierre_actual < actual.get("Open")
+            confirmado = bool(tocó_resistencia and rebotó)
 
-    atr = _ultimo(df, "ATR_14") or 0
-    margen = atr * 0.1
-    if direccion == "BUY":
-        tocó_soporte = actual.get("Low") <= zona_activacion + margen
-        rebotó = cierre_actual > zona_activacion and cierre_actual > actual.get("Open")
-        return bool(tocó_soporte and rebotó)
+    if confirmado and _confirmacion_debil(df):
+        print("ℹ️ Quiebre/rebote confirmado por precio, pero volumen y ADX débiles (posible falso quiebre); se mantiene en vigilancia.")
+        return False
 
-    tocó_resistencia = actual.get("High") >= zona_activacion - margen
-    rebotó = cierre_actual < zona_activacion and cierre_actual < actual.get("Open")
-    return bool(tocó_resistencia and rebotó)
+    return confirmado
 
 
 # ---------------------------------------------------------------------------
@@ -631,6 +692,12 @@ def generar_senal(nombre, ticker, datos_tf):
         df_gatillo, zona_activacion, direccion, patron_detectado
     )
 
+    # Fuerza de tendencia (ADX) y participación (volumen relativo) de la vela de gatillo,
+    # para dar contexto de seguridad explícito en la alerta "ENTRA AHORA" (ver
+    # construir_datos_senal) además de usarse como filtro en detectar_activacion_confirmada.
+    adx = _ultimo(df_gatillo, "ADX_14")
+    volumen_relativo = _ultimo(df_gatillo, "Volumen_Relativo")
+
     sesgo_1d = _sesgo_ema(d1)
     sesgo_1h = _sesgo_ema(h1)
     if sesgo_1d and sesgo_1h:
@@ -674,6 +741,7 @@ def generar_senal(nombre, ticker, datos_tf):
         "distancia_pct_activacion": distancia_pct_activacion,
         "pre_alerta_inminente": pre_alerta_inminente,
         "soporte": soporte, "resistencia": resistencia,
+        "adx": adx, "volumen_relativo": volumen_relativo,
     }
 
 
@@ -929,11 +997,19 @@ def narrativa_respaldo(r):
 def construir_datos_senal(r, timeframe="1H"):
     """Empaqueta los niveles duros ya calculados por el motor cuantitativo (Python)
     junto con el contexto técnico disponible, para que la IA los audite sin estimar
-    ni modificar un solo decimal."""
+    ni modificar un solo decimal. Incluye también el contexto de seguridad (volumen,
+    fuerza de tendencia ADX y noticias recientes) que detectar_activacion_confirmada ya
+    usó como filtro, para que la IA redacte el porqué de la entrada con datos reales en
+    vez de frases genéricas. Las noticias se piden aquí (no antes) porque esta función
+    solo se llama para el activo puntual cuyo gatillo ya se confirmó."""
     distancia_sl = abs(r["precio"] - r["sl"])
     distancia_tp1 = abs(r["sps"][0] - r["precio"])
     ratio_riesgo_beneficio = round(distancia_tp1 / distancia_sl, 2) if distancia_sl > 0 else 0.0
     distancia_sl_pct = round((distancia_sl / r["precio"]) * 100, 3) if r["precio"] else 0.0
+
+    titulares = obtener_titulares_noticias(r["ticker"])
+    adx = r.get("adx")
+    volumen_relativo = r.get("volumen_relativo")
 
     return {
         "activo": r["nombre"],
@@ -956,6 +1032,9 @@ def construir_datos_senal(r, timeframe="1H"):
         "patron_chartista": r["patron_label"] or "sin patrón Doble Suelo/Techo confirmado",
         "probabilidad_confluencia_pct": r["probabilidad"],
         "factor_que_falta_para_confirmar": r["factor_faltante"],
+        "fuerza_tendencia_adx": round(adx, 1) if adx is not None else "no disponible",
+        "volumen_vs_promedio_20": round(volumen_relativo, 2) if volumen_relativo is not None else "no disponible",
+        "titulares_noticias_recientes": " | ".join(titulares) if titulares else "sin titulares disponibles",
     }
 
 
