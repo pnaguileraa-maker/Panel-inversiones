@@ -1,0 +1,10 @@
+# Dependencias para vigilancia_mt5.py (entorno local venv_mt5, Python 3.12).
+# MetaTrader5 es exclusivo de Windows y no se usa en requirements.txt (ese corre en
+# GitHub Actions, Linux) — por eso esta lista queda separada.
+MetaTrader5
+python-dotenv
+pandas
+requests
+yfinance
+matplotlib
+anthropic

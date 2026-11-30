@@ -9,12 +9,14 @@ __pycache__/
 *.pyo
 .venv/
 venv/
+venv_mt5/
 *.egg-info/
 
 # Artefactos temporales generados por el script
 graficos_*/
 ejecucion.log
 /index.html
+estado_vigilancia_mt5.json
 
 # IDE
 .idea/
