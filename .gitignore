@@ -20,3 +20,7 @@ estado_vigilancia_mt5.json
 
 # IDE
 .idea/
+
+# MQL5: binarios compilados y logs, solo se versiona el .mq5 fuente
+mql5/*.ex5
+mql5/compile.log
