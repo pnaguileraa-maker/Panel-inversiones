@@ -2,17 +2,35 @@
   "Bitcoin": {
     "ticker": "BTC-USD",
     "direccion": "SELL",
-    "precio_entrada": 60267.41015625,
-    "sl": 60734.039788,
+    "precio_entrada": 61392.359375,
+    "sl": 62139.174581,
     "sps": [
-      59872.569699,
-      59405.940067,
-      58939.310435,
-      58472.680804,
-      58006.051172
+      61176.834724,
+      60922.123772,
+      60667.412821,
+      60412.701869,
+      60157.990918
+    ],
+    "tps_alcanzados": [
+      1
+    ],
+    "fecha_apertura": "2026-11-27T10:59:52.322556-03:00",
+    "probabilidad_apertura": 85.0
+  },
+  "Gas Natural": {
+    "ticker": "NG=F",
+    "direccion": "BUY",
+    "precio_entrada": 3.556999921798706,
+    "sl": 3.363186,
+    "sps": [
+      3.572479,
+      3.590771,
+      3.609064,
+      3.627357,
+      3.64565
     ],
     "tps_alcanzados": [],
-    "fecha_apertura": "2026-11-25T18:08:19.475350-03:00",
-    "probabilidad_apertura": 70.0
+    "fecha_apertura": "2026-12-01T11:52:54.780484-03:00",
+    "probabilidad_apertura": 75.0
   }
 }
