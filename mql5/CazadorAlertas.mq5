@@ -13,9 +13,8 @@
 //--- Credenciales: se configuran al adjuntar el EA al grafico, nunca en el codigo
 input string InpTelegramBotToken = "";
 input string InpTelegramChatId   = "";
-input string InpGroqApiKey       = "";
-input string InpGeminiApiKey     = "";
 input int    InpIntervaloSondeoSeg = 30;
+input bool   InpModoPrueba = false; // true = al cargar, dispara UNA alerta sintetica (Oro) para probar el formato de Telegram
 
 //--- Activos vigilados (mismo mapeo confirmado contra Pepperstone)
 #define NUM_ACTIVOS 5
@@ -138,7 +137,36 @@ int OnInit()
    EnviarTelegramTexto("<b>Vigilancia MQL5 en vivo iniciada</b> - sondeando cada " +
                        IntegerToString(InpIntervaloSondeoSeg) + "s.");
 
+   if(InpModoPrueba)
+      EjecutarPruebaAlerta();
+
    return(INIT_SUCCEEDED);
+  }
+
+//+------------------------------------------------------------------------+
+//| Modo prueba: dispara UNA alerta sintetica (con precio/ATR/soporte reales|
+//| de Oro en H1) para validar de punta a punta Groq->Gemini->Telegram sin  |
+//| esperar a que el mercado cumpla las 3 condiciones del gatillo real.     |
+//+------------------------------------------------------------------------+
+void EjecutarPruebaAlerta()
+  {
+   Snapshot h1;
+   if(!ObtenerSnapshot(0, TF_H1, h1))
+     {
+      Print("Modo prueba: no se pudo obtener snapshot de ", ActivoNombre[0], " para la prueba.");
+      return;
+     }
+
+   string direccion = (h1.ema50 > h1.ema200) ? "BUY" : "SELL";
+   double precio = SymbolInfoDouble(ActivoSimbolo[0], SYMBOL_BID);
+   if(precio <= 0) precio = h1.close;
+
+   double sl; double sps[];
+   CalcularNivelesIntradia(precio, h1.atr, direccion, h1.minimo20, h1.maximo20, sl, sps);
+
+   Print("Modo prueba: disparando alerta sintetica (", direccion, ") para ", ActivoNombre[0]);
+   EnviarAlertaEntraAhora(0, direccion, precio, sl, sps, "Prueba de modo diagnostico", "", h1.adx, h1.volRel,
+                          SesgoEma(h1), SesgoEma(h1), h1.rsiActual, h1.minimo20, false);
   }
 
 //+------------------------------------------------------------------------+
@@ -644,178 +672,89 @@ void ProcesarActivo(int a)
    double sl; double sps[];
    CalcularNivelesIntradia(precio, atr, direccion, soporte, resistencia, sl, sps);
 
-   EnviarAlertaEntraAhora(a, direccion, probabilidad, precio, sl, sps, soporte, resistencia,
-                          estructuraLabel, etiquetaPatron, gatillo.adx, gatillo.volRel, atr);
+   string sesgo1d = SesgoEma(d1);
+   string sesgo1h = SesgoEma(h1);
+
+   EnviarAlertaEntraAhora(a, direccion, precio, sl, sps, estructuraLabel, etiquetaPatron,
+                          gatillo.adx, gatillo.volRel, sesgo1d, sesgo1h, gatillo.rsiActual,
+                          zonaActivacion, patronDetectado);
 
    UltimaVelaAlertada[a] = gatillo.tiempoVela;
    GlobalVariableSet("CazadorAlertas_UltimaVela_" + ActivoNombre[a], (double)gatillo.tiempoVela);
   }
 
 //+------------------------------------------------------------------------+
-//| Construye y envia la alerta ENTRA AHORA (Groq -> Gemini -> determinista)|
+//| Construye y envia la alerta ENTRA AHORA: un solo mensaje, inmediato,    |
+//| sin IA (Groq/Gemini via WebRequest no es confiable en esta maquina --  |
+//| ver nota historica mas abajo) -- la prioridad es la oportunidad, no la |
+//| prosa. Formato calcado del canal de referencia que el usuario pidio    |
+//| seguir: circulo BUY/SELL, niveles secos, una linea de motivo citada.   |
 //+------------------------------------------------------------------------+
-void EnviarAlertaEntraAhora(int a, string direccion, double probabilidad, double precio, double sl, double &sps[],
-                             double soporte, double resistencia, string estructuraLabel, string patronLabel,
-                             double adx, double volRel, double atr)
+void EnviarAlertaEntraAhora(int a, string direccion, double precio, double sl, double &sps[],
+                             string estructuraLabel, string patronLabel, double adx, double volRel,
+                             string sesgo1d, string sesgo1h, double rsiGatillo, double zonaActivacion,
+                             bool patronDetectado)
   {
-   double distanciaSl = MathAbs(precio - sl);
-   double distanciaTp1 = MathAbs(sps[0] - precio);
-   double ratioRB = (distanciaSl > 0) ? NormalizeDouble(distanciaTp1 / distanciaSl, 2) : 0.0;
-   double distanciaSlPct = (precio > 0) ? NormalizeDouble((distanciaSl / precio) * 100.0, 3) : 0.0;
-
-   // Veto duro de calidad: igual que Python, nunca se manda con R:R < 1:1.5
-   if(ratioRB < 1.5)
-     {
-      Print("Gatillo confirmado para ", ActivoNombre[a], " pero R:R=", ratioRB, " < 1.5; se descarta.");
-      return;
-     }
-
-   string titulares = ObtenerTitularesNoticias(ActivoSimbolo[a]);
-
-   string textoIA = GenerarAnalisisInstitucional(a, direccion, precio, soporte, resistencia, sl, distanciaSlPct,
-                                                  sps, ratioRB, estructuraLabel, patronLabel, probabilidad,
-                                                  adx, volRel, titulares);
-
-   string mensaje;
-   if(textoIA == "DESCARTAR_IA")
-     {
-      Print("Gatillo confirmado para ", ActivoNombre[a], " pero el filtro de calidad institucional lo descarto.");
-      return;
-     }
-   else if(textoIA != "")
-     {
-      mensaje = "<b>ENTRA AHORA - " + (direccion == "BUY" ? "COMPRA CONFIRMADA" : "VENTA CONFIRMADA") + "</b>\n" +
-                "<i>" + ActivoNombre[a] + " (" + ActivoSimbolo[a] + ") - Probabilidad " + DoubleToString(probabilidad, 0) + "%</i>\n\n" +
-                textoIA +
-                "\n\n<i>Contenido educativo generado automaticamente. No constituye asesoria financiera personalizada.</i>";
-     }
-   else
-     {
-      mensaje = ConstruirMensajeDeterministico(a, direccion, precio, soporte, resistencia, sl, distanciaSlPct,
-                                                sps, ratioRB, estructuraLabel, patronLabel, probabilidad, adx, volRel);
-     }
-
+   string mensaje = ConstruirMensajeAlerta(a, direccion, precio, sl, sps, estructuraLabel, patronLabel,
+                                            adx, volRel, sesgo1d, sesgo1h, rsiGatillo, zonaActivacion,
+                                            patronDetectado);
    EnviarTelegramTexto(mensaje);
    Print("Alerta ENTRA AHORA enviada para ", ActivoNombre[a]);
   }
 
 //+------------------------------------------------------------------------+
-//| Mensaje determinista de respaldo (sin IA) -- nunca se pierde la alerta |
+//| Motivo profesional ("por que ahora"), 100% determinista -- se arma con |
+//| datos que el EA ya calculo (tendencia, RSI, nivel exacto del gatillo,  |
+//| ADX, volumen), sin ninguna llamada a IA/internet: cero demora y cero   |
+//| riesgo de que el mensaje llegue tarde o no llegue.                     |
 //+------------------------------------------------------------------------+
-string ConstruirMensajeDeterministico(int a, string direccion, double precio, double soporte, double resistencia,
-                                       double sl, double distanciaSlPct, double &sps[], double ratioRB,
-                                       string estructuraLabel, string patronLabel, double probabilidad,
-                                       double adx, double volRel)
+string ConstruirMotivo(string direccion, string sesgo1d, string sesgo1h, double rsiGatillo,
+                        bool patronDetectado, string patronLabel, string estructuraLabel,
+                        double zonaActivacion, double adx, double volRel)
   {
-   string accion = (direccion == "BUY") ? "COMPRA (LONG)" : "VENTA (SHORT)";
-   string msg = "<b>ENTRA AHORA - " + accion + " CONFIRMADA</b>\n";
-   msg += "<i>" + ActivoNombre[a] + " (" + ActivoSimbolo[a] + ") - Probabilidad " + DoubleToString(probabilidad, 0) + "%</i>\n\n";
-   msg += "<b>Mapa de Niveles:</b>\n";
-   msg += "- Soporte: <code>" + DoubleToString(soporte, 4) + "</code>\n";
-   msg += "- Resistencia: <code>" + DoubleToString(resistencia, 4) + "</code>\n\n";
-   msg += "<b>Niveles de Ejecucion:</b>\n";
-   msg += "- Entrada: <code>" + DoubleToString(precio, 4) + "</code>\n";
-   msg += "- Stop Loss: <code>" + DoubleToString(sl, 4) + "</code> (" + DoubleToString(distanciaSlPct, 2) + "%)\n";
-   msg += "- Take Profit 1: <code>" + DoubleToString(sps[0], 4) + "</code>\n";
-   msg += "- Take Profit 2: <code>" + DoubleToString(sps[1], 4) + "</code>\n";
-   msg += "- Ratio R:R: <code>1:" + DoubleToString(ratioRB, 2) + "</code>\n\n";
-   msg += "<b>Confirmacion de seguridad:</b> Volumen " + DoubleToString(volRel, 2) + "x el promedio, ADX " +
-          DoubleToString(adx, 1) + ". Estructura: " + estructuraLabel;
-   if(patronLabel != "")
-      msg += ". Patron: " + patronLabel;
-   msg += ".\n";
-   msg += "<b>Invalidacion:</b> cierre en contra del Stop Loss.\n";
-   msg += "<b>Plan de gestion:</b> mover SL a Break Even al tocar TP1 y cerrar 50%.\n\n";
-   msg += "<i>Contenido educativo generado automaticamente. No constituye asesoria financiera personalizada.</i>";
-   return(msg);
+   string objetivo = (direccion == "BUY") ? "alcista" : "bajista";
+
+   string tendencia;
+   if(sesgo1d == objetivo && sesgo1h == objetivo)
+      tendencia = "Tendencia 1D y 1H alineadas a favor";
+   else if(sesgo1h == objetivo)
+      tendencia = "Tendencia 1H a favor (1D mixta)";
+   else
+      tendencia = "Momentum de corto plazo a favor pese a 1D mixto";
+
+   string gatillo;
+   if(patronDetectado)
+      gatillo = "Ruptura confirmada por vela cerrada (" + EscaparHTML(patronLabel) + ") en " +
+                DoubleToString(NumeroSeguro(zonaActivacion), 4);
+   else
+      gatillo = "Rebote confirmado por vela cerrada en " + EscaparHTML(estructuraLabel) + " (" +
+                DoubleToString(NumeroSeguro(zonaActivacion), 4) + ")";
+
+   return(tendencia + ". " + gatillo + ". RSI " + DoubleToString(NumeroSeguro(rsiGatillo), 1) +
+          ". ADX " + DoubleToString(NumeroSeguro(adx), 1) + ", volumen " +
+          DoubleToString(NumeroSeguro(volRel), 2) + "x promedio.");
   }
 
 //+------------------------------------------------------------------------+
-//| Analisis institucional: Groq -> Gemini -> "" (y el caller usa el       |
-//| mensaje determinista si vuelve ""). Devuelve "DESCARTAR_IA" si la IA   |
-//| aplico el veto de calidad.                                              |
+//| Mensaje de alerta: circulo + accion + simbolo, entrada, SL, TP1-5, y   |
+//| un breve motivo profesional citado (por que entrar ahora).             |
 //+------------------------------------------------------------------------+
-string SYSTEM_PROMPT_INSTITUCIONAL =
-   "Eres un Gestor de Riesgo Cuantitativo y Trader Institucional especializado en materias primas "
-   "(WTI, Oro XAU/USD), indices y ETFs. Tu unica funcion es auditar senales tecnicas precalculadas y "
-   "redactar alertas ejecutivas para Telegram.\n\n"
-   "CONTEXTO: este mensaje solo se dispara cuando el precio YA confirmo el quiebre/rebote del nivel "
-   "de soporte o resistencia: es una oportunidad de entrada vigente en este momento. Redacta con "
-   "urgencia y precision, nunca en condicional.\n\n"
-   "Los datos de entrada incluyen fuerza_tendencia_adx, volumen_vs_promedio_20 y "
-   "titulares_noticias_recientes (puede venir vacio, no inventes nada si dice 'sin titulares').\n\n"
-   "REGLAS ESTRICTAS:\n"
-   "1. CERO CALCULOS INVENTADOS: usa exclusivamente los precios y niveles entregados.\n"
-   "2. FILTRO DE CALIDAD (VETO): si el Ratio R:R es menor a 1:1.5, si la tendencia macro contradice "
-   "la entrada sin divergencia clara, o si ADX bajo + volumen debil coinciden con otra debilidad, "
-   "responde UNICAMENTE con la palabra: DESCARTAR.\n"
-   "3. TONO: espanol tecnico, directo. Maximo 180 palabras. HTML compatible con Telegram (<b>,<i>,<code>).\n\n"
-   "ESTRUCTURA: Tesis en 2 lineas, Mapa de Niveles (Soporte/Resistencia), Niveles de Ejecucion "
-   "(Entrada/SL/TP1/TP2/R:R), Confirmacion de seguridad (volumen+ADX+noticias), Invalidacion, Plan de gestion.";
-
-string GenerarAnalisisInstitucional(int a, string direccion, double precio, double soporte, double resistencia,
-                                     double sl, double distanciaSlPct, double &sps[], double ratioRB,
-                                     string estructuraLabel, string patronLabel, double probabilidad,
-                                     double adx, double volRel, string titulares)
+string ConstruirMensajeAlerta(int a, string direccion, double precio, double sl, double &sps[],
+                               string estructuraLabel, string patronLabel, double adx, double volRel,
+                               string sesgo1d, string sesgo1h, double rsiGatillo, double zonaActivacion,
+                               bool patronDetectado)
   {
-   string datosJson = "{";
-   datosJson += "\"activo\":\"" + EscaparJSON(ActivoNombre[a]) + "\",";
-   datosJson += "\"ticker\":\"" + EscaparJSON(ActivoSimbolo[a]) + "\",";
-   datosJson += "\"sesgo\":\"" + (direccion == "BUY" ? "COMPRA" : "VENTA") + "\",";
-   datosJson += "\"precio_entrada\":" + DoubleToString(precio, 5) + ",";
-   datosJson += "\"soporte\":" + DoubleToString(soporte, 5) + ",";
-   datosJson += "\"resistencia\":" + DoubleToString(resistencia, 5) + ",";
-   datosJson += "\"stop_loss\":" + DoubleToString(sl, 5) + ",";
-   datosJson += "\"distancia_sl_pct\":" + DoubleToString(distanciaSlPct, 3) + ",";
-   datosJson += "\"take_profit_1\":" + DoubleToString(sps[0], 5) + ",";
-   datosJson += "\"take_profit_2\":" + DoubleToString(sps[1], 5) + ",";
-   datosJson += "\"ratio_riesgo_beneficio\":" + DoubleToString(ratioRB, 2) + ",";
-   datosJson += "\"estructura_rebote\":\"" + EscaparJSON(estructuraLabel) + "\",";
-   datosJson += "\"patron_chartista\":\"" + EscaparJSON(patronLabel == "" ? "sin patron confirmado" : patronLabel) + "\",";
-   datosJson += "\"probabilidad_confluencia_pct\":" + DoubleToString(probabilidad, 1) + ",";
-   datosJson += "\"fuerza_tendencia_adx\":" + DoubleToString(adx, 1) + ",";
-   datosJson += "\"volumen_vs_promedio_20\":" + DoubleToString(volRel, 2) + ",";
-   datosJson += "\"titulares_noticias_recientes\":\"" + EscaparJSON(titulares == "" ? "sin titulares disponibles" : titulares) + "\"";
-   datosJson += "}";
+   string circulo = (direccion == "BUY") ? "🟢" : "🔴";
+   string msg = circulo + " <b>" + direccion + " " + EscaparHTML(ActivoSimbolo[a]) + "</b>\n\n";
+   msg += "🚀 " + DoubleToString(NumeroSeguro(precio), 4) + "\n";
+   msg += "SL: " + DoubleToString(NumeroSeguro(sl), 4) + "\n";
+   for(int i = 0; i < NUM_STOP_PROFITS; i++)
+      msg += "TP " + IntegerToString(i + 1) + ": " + DoubleToString(NumeroSeguro(sps[i]), 4) + "\n";
 
-   string resultado = "";
-
-   if(InpGroqApiKey != "")
-     {
-      string body = "{\"model\":\"openai/gpt-oss-120b\",\"temperature\":0.2,\"max_tokens\":900,"
-                    "\"reasoning_effort\":\"low\",\"messages\":["
-                    "{\"role\":\"system\",\"content\":\"" + EscaparJSON(SYSTEM_PROMPT_INSTITUCIONAL) + "\"},"
-                    "{\"role\":\"user\",\"content\":\"" + EscaparJSON(datosJson) + "\"}]}";
-      string headers = "Content-Type: application/json\r\nAuthorization: Bearer " + InpGroqApiKey + "\r\n";
-      string respuesta;
-      if(LlamarWebRequest("https://api.groq.com/openai/v1/chat/completions", headers, body, respuesta))
-         resultado = ExtraerContenidoGroq(respuesta);
-     }
-
-   if(resultado == "" && InpGeminiApiKey != "")
-     {
-      string body = "{\"system_instruction\":{\"parts\":[{\"text\":\"" + EscaparJSON(SYSTEM_PROMPT_INSTITUCIONAL) + "\"}]},"
-                    "\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"" + EscaparJSON(datosJson) + "\"}]}],"
-                    "\"generationConfig\":{\"temperature\":0.2,\"maxOutputTokens\":500}}";
-      string headers = "Content-Type: application/json\r\n";
-      string url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + InpGeminiApiKey;
-      string respuesta;
-      if(LlamarWebRequest(url, headers, body, respuesta))
-         resultado = ExtraerContenidoGemini(respuesta);
-     }
-
-   if(resultado == "")
-      return(""); // el caller usa el mensaje determinista
-
-   string resultadoTrim = resultado;
-   StringTrimLeft(resultadoTrim);
-   StringTrimRight(resultadoTrim);
-   string resultadoUpper = resultadoTrim;
-   StringToUpper(resultadoUpper);
-   if(resultadoUpper == "DESCARTAR")
-      return("DESCARTAR_IA");
-
-   return(resultado);
+   string motivo = ConstruirMotivo(direccion, sesgo1d, sesgo1h, rsiGatillo, patronDetectado,
+                                    patronLabel, estructuraLabel, zonaActivacion, adx, volRel);
+   msg += "\n🎯 <b>Por que ahora:</b>\n<blockquote>" + motivo + "</blockquote>";
+   return(msg);
   }
 
 //+------------------------------------------------------------------------+
@@ -824,7 +763,11 @@ string GenerarAnalisisInstitucional(int a, string direccion, double precio, doub
 bool LlamarWebRequest(string url, string headers, string body, string &respuestaTexto)
   {
    char data[];
-   int len = StringToCharArray(body, data, 0, StringLen(body), CP_UTF8);
+   // WHOLE_ARRAY (no StringLen explicito) es obligatorio para que la funcion SI
+   // agregue el byte nulo final -- con un conteo explicito no lo agrega, y el
+   // ArrayResize(-1) de todas formas recortaba el ULTIMO BYTE REAL del body
+   // (confirmado: asi se truncaba el JSON enviado a Groq/Gemini).
+   int len = StringToCharArray(body, data, 0, WHOLE_ARRAY, CP_UTF8);
    if(len > 0) ArrayResize(data, len - 1); // recorta el byte nulo final
 
    char result[];
@@ -856,47 +799,6 @@ bool LlamarWebRequest(string url, string headers, string body, string &respuesta
   }
 
 //+------------------------------------------------------------------------+
-//| Extractores minimos de un campo string dentro del JSON de respuesta    |
-//+------------------------------------------------------------------------+
-string ExtraerStringJSON(string json, string marcador)
-  {
-   int pos = StringFind(json, marcador);
-   if(pos < 0) return("");
-   int inicio = pos + StringLen(marcador);
-
-   string resultado = "";
-   bool escapando = false;
-   for(int i = inicio; i < StringLen(json); i++)
-     {
-      ushort c = StringGetCharacter(json, i);
-      if(escapando)
-        {
-         if(c == 'n') resultado += "\n";
-         else if(c == 't') resultado += "\t";
-         else if(c == '"') resultado += "\"";
-         else if(c == '\\') resultado += "\\";
-         else resultado += CharToString((uchar)c);
-         escapando = false;
-         continue;
-        }
-      if(c == '\\') { escapando = true; continue; }
-      if(c == '"') break;
-      resultado += CharToString((uchar)c);
-     }
-   return(resultado);
-  }
-
-string ExtraerContenidoGroq(string json)
-  {
-   return(ExtraerStringJSON(json, "\"content\":\""));
-  }
-
-string ExtraerContenidoGemini(string json)
-  {
-   return(ExtraerStringJSON(json, "\"text\":\""));
-  }
-
-//+------------------------------------------------------------------------+
 //| Escapa un string para insertarlo como valor JSON                       |
 //+------------------------------------------------------------------------+
 string EscaparJSON(string texto)
@@ -911,14 +813,27 @@ string EscaparJSON(string texto)
   }
 
 //+------------------------------------------------------------------------+
-//| Titulares de noticias recientes (si el bróker/simbolo los expone)      |
+//| Escapa un string dinamico antes de insertarlo en un mensaje HTML de     |
+//| Telegram -- si trae un "<" o "&" sueltos, Telegram rechaza el mensaje   |
+//| ENTERO con 400 "can't parse entities" y la alerta real se pierde.       |
 //+------------------------------------------------------------------------+
-string ObtenerTitularesNoticias(string simbolo)
+string EscaparHTML(string texto)
   {
-   // MT5 no expone un feed de noticias por simbolo de forma sencilla via MQL5
-   // puro (a diferencia de yfinance en la version Python); se deja vacio y la
-   // IA/el mensaje determinista lo tratan como "sin titulares disponibles".
-   return("");
+   string r = texto;
+   StringReplace(r, "&", "&amp;");
+   StringReplace(r, "<", "&lt;");
+   StringReplace(r, ">", "&gt;");
+   return(r);
+  }
+
+//+------------------------------------------------------------------------+
+//| Devuelve 0 si el valor no es un numero valido (NaN/inf) -- un indicador |
+//| con historial insuficiente puede devolver NaN, y DoubleToString(nan,..)|
+//| produce texto que rompe el JSON de cola_analisis.txt mas adelante.     |
+//+------------------------------------------------------------------------+
+double NumeroSeguro(double valor)
+  {
+   return(MathIsValidNumber(valor) ? valor : 0.0);
   }
 
 //+------------------------------------------------------------------------+
@@ -934,7 +849,9 @@ string ObtenerTitularesNoticias(string simbolo)
 void EncolarMensajeTelegram(string texto)
   {
    uchar textoBytes[];
-   int n = StringToCharArray(texto, textoBytes, 0, StringLen(texto), CP_UTF8);
+   // WHOLE_ARRAY (no StringLen explicito): ver nota en LlamarWebRequest -- sin esto
+   // se perdia el ultimo caracter de CADA mensaje encolado.
+   int n = StringToCharArray(texto, textoBytes, 0, WHOLE_ARRAY, CP_UTF8);
    if(n > 0) ArrayResize(textoBytes, n - 1);
 
    uchar key[];

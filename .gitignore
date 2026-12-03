@@ -24,3 +24,4 @@ estado_vigilancia_mt5.json
 # MQL5: binarios compilados y logs, solo se versiona el .mq5 fuente
 mql5/*.ex5
 mql5/compile.log
+puente_telegram.log

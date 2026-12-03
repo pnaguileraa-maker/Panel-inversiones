@@ -45,6 +45,7 @@ def enviar_telegram_mensaje(texto):
         if res.status_code == 200:
             return True
         print(f"Telegram devolvio {res.status_code}: {res.text}")
+        print(f"Texto que se intento enviar: {texto!r}")
         return False
     except Exception as e:
         print(f"Excepcion al enviar a Telegram: {e}")
