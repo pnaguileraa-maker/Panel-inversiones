@@ -1,1 +1,18 @@
-{}
+{
+  "Gas Natural": {
+    "ticker": "NG=F",
+    "direccion": "BUY",
+    "precio_entrada": 3.617000102996826,
+    "sl": 3.580693,
+    "sps": [
+      3.647722,
+      3.684029,
+      3.720336,
+      3.756643,
+      3.79295
+    ],
+    "tps_alcanzados": [],
+    "fecha_apertura": "2026-12-17T14:12:47.008673-03:00",
+    "probabilidad_apertura": 75.0
+  }
+}
